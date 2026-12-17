@@ -1,0 +1,133 @@
+name: Build IPA
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Write source code
+        run: |
+          mkdir Sources
+          cat > Sources/App.swift <<'EOF'
+          import SwiftUI
+          import AVFoundation
+          import UniformTypeIdentifiers
+
+          @main
+          struct M4AtoWAVApp: App {
+              var body: some Scene { WindowGroup { ContentView() } }
+          }
+
+          func convertToWav(_ source: URL) throws -> URL {
+              let scoped = source.startAccessingSecurityScopedResource()
+              defer { if scoped { source.stopAccessingSecurityScopedResource() } }
+
+              let out = FileManager.default.temporaryDirectory
+                  .appendingPathComponent(source.deletingPathExtension().lastPathComponent)
+                  .appendingPathExtension("wav")
+              try? FileManager.default.removeItem(at: out)
+
+              do {
+                  let input = try AVAudioFile(forReading: source)
+                  let format = input.processingFormat
+                  let settings: [String: Any] = [
+                      AVFormatIDKey: kAudioFormatLinearPCM,
+                      AVSampleRateKey: format.sampleRate,
+                      AVNumberOfChannelsKey: format.channelCount,
+                      AVLinearPCMBitDepthKey: 16,
+                      AVLinearPCMIsFloatKey: false,
+                      AVLinearPCMIsBigEndianKey: false,
+                      AVLinearPCMIsNonInterleaved: false
+                  ]
+                  let output = try AVAudioFile(forWriting: out, settings: settings,
+                      commonFormat: format.commonFormat, interleaved: format.isInterleaved)
+                  guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 32768) else {
+                      throw CocoaError(.fileReadCorruptFile)
+                  }
+                  while input.framePosition < input.length {
+                      try input.read(into: buffer)
+                      if buffer.frameLength == 0 { break }
+                      try output.write(from: buffer)
+                  }
+              }
+              return out
+          }
+
+          struct ContentView: View {
+              @State private var picking = false
+              @State private var busy = false
+              @State private var result: URL?
+              @State private var error: String?
+
+              var body: some View {
+                  VStack(spacing: 24) {
+                      Image(systemName: "waveform")
+                          .font(.system(size: 80)).foregroundStyle(.tint)
+                      Text("M4A ← WAV").font(.largeTitle.bold())
+                      Button("اختر ملف صوت") { picking = true }
+                          .buttonStyle(.borderedProminent).controlSize(.large)
+                          .disabled(busy)
+                      if busy { ProgressView("جاري التحويل...") }
+                      if let result {
+                          Text(result.lastPathComponent).font(.footnote)
+                          ShareLink(item: result) {
+                              Label("حفظ أو مشاركة WAV", systemImage: "square.and.arrow.up")
+                          }
+                          .buttonStyle(.bordered).controlSize(.large)
+                      }
+                      if let error {
+                          Text(error).foregroundStyle(.red).multilineTextAlignment(.center)
+                      }
+                  }
+                  .padding()
+                  .fileImporter(isPresented: $picking,
+                                allowedContentTypes: [.mpeg4Audio]) { picked in
+                      guard case .success(let url) = picked else { return }
+                      busy = true; result = nil; error = nil
+                      Task {
+                          do {
+                              result = try await Task.detached { try convertToWav(url) }.value
+                          } catch let e {
+                              error = "فشل التحويل: \(e.localizedDescription)"
+                          }
+                          busy = false
+                      }
+                  }
+              }
+          }
+          EOF
+          cat > project.yml <<'EOF'
+          name: M4AtoWAV
+          options:
+            bundleIdPrefix: com.example
+          targets:
+            M4AtoWAV:
+              type: application
+              platform: iOS
+              deploymentTarget: "16.0"
+              sources: [Sources]
+              info:
+                path: Info.plist
+                properties:
+                  CFBundleDisplayName: M4A to WAV
+                  UILaunchScreen: {}
+                  UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+              settings:
+                base:
+                  TARGETED_DEVICE_FAMILY: "1"
+                  SWIFT_VERSION: "5.9"
+          EOF
+      - name: Build
+        run: |
+          brew install xcodegen
+          xcodegen generate
+          xcodebuild -project M4AtoWAV.xcodeproj -scheme M4AtoWAV -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO build
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/M4AtoWAV.app Payload/
+          zip -r M4AtoWAV.ipa Payload
+      - uses: actions/upload-artifact@v4
+        with:
+          name: M4AtoWAV-ipa
+          path: M4AtoWAV.ipa
